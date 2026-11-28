@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,9 +31,10 @@ type service struct {
 	cfg          *settings
 	logger       *slog.Logger
 	queue        *queue
-	limiter      *limiter
 	metrics      metrics
 	started      time.Time
+	enqueueWait  time.Duration
+	retryDelay   func(attempt int) time.Duration
 	newDeliverer func() (deliverer, error)
 
 	wg            sync.WaitGroup
@@ -39,15 +42,33 @@ type service struct {
 }
 
 func newService(cfg *settings, logger *slog.Logger) *service {
-	primaryDown := &cooldown{}
+	primaryShared := newServerShared(cfg.primaryInterval)
+	var backupShared *serverShared
+	if cfg.backup != nil {
+		backupShared = newServerShared(cfg.backupInterval)
+	}
 	return &service{
 		cfg: cfg, logger: logger, started: time.Now(),
-		queue:   newQueue(cfg.queueCapacity),
-		limiter: &limiter{interval: cfg.sendInterval},
+		queue:       newQueue(cfg.queueCapacity),
+		enqueueWait: EnqueueWaitTimeout,
+		retryDelay:  defaultRetryDelay,
 		newDeliverer: func() (deliverer, error) {
-			return newMailer(cfg, primaryDown, logger)
+			return newMailer(cfg, primaryShared, backupShared, logger)
 		},
 	}
+}
+
+func defaultRetryDelay(attempt int) time.Duration {
+	delay := RetryBaseDelay
+	for i := 1; i < attempt && delay < RetryMaxDelay; i++ {
+		if delay > RetryMaxDelay/2 {
+			delay = RetryMaxDelay
+			break
+		}
+		delay *= 2
+	}
+	jitter := 0.8 + rand.Float64()*0.4
+	return time.Duration(float64(delay) * jitter)
 }
 
 func run(ctx context.Context, cfg *settings, logger *slog.Logger) error {
@@ -57,7 +78,7 @@ func run(ctx context.Context, cfg *settings, logger *slog.Logger) error {
 		return fmt.Errorf("listen http: %w", err)
 	}
 	if err := svc.start(); err != nil {
-		listener.Close()
+		_ = listener.Close()
 		return err
 	}
 	server := &http.Server{
@@ -134,8 +155,11 @@ func (s *service) drain(ctx context.Context) error {
 	}
 }
 
-func (s *service) submit(t *task) error {
-	if err := s.queue.push(t); err != nil {
+func (s *service) submit(ctx context.Context, t *task) error {
+	if len(t.Pending) == 0 && len(t.Recipients) > 0 {
+		t.Pending = slices.Clone(t.Recipients)
+	}
+	if err := s.queue.push(ctx, t, s.enqueueWait); err != nil {
 		return err
 	}
 	s.metrics.accepted.Add(1)
@@ -179,13 +203,15 @@ func (s *service) process(ctx context.Context, id int, d deliverer, t *task) {
 	if t.Attempts > s.cfg.maxRetries {
 		s.metrics.failed.Add(1)
 		s.queue.done()
-		log.Error("send failed", "error", err)
+		delivered := len(t.Recipients) - len(t.Pending)
+		log.Error("send failed", "error", err, "delivered", delivered, "undelivered", len(t.Pending))
 		return
 	}
+	delay := s.retryDelay(t.Attempts)
 	s.metrics.retries.Add(1)
 	log.Warn("send failed, retrying", "retry", t.Attempts, "max_retries", s.cfg.maxRetries,
-		"retry_in", s.cfg.sendInterval.String(), "error", err)
-	s.queue.retryAfter(t, s.cfg.sendInterval)
+		"retry_in", delay.String(), "undelivered", len(t.Pending), "error", err)
+	s.queue.retryAfter(t, delay)
 }
 
 func (s *service) attempt(ctx context.Context, d deliverer, t *task) (err error) {
@@ -195,14 +221,11 @@ func (s *service) attempt(ctx context.Context, d deliverer, t *task) (err error)
 			err = fmt.Errorf("delivery panicked: %v", r)
 		}
 	}()
-	if err := s.limiter.wait(ctx); err != nil {
-		return err
-	}
-	// 超时由 mailer 按服务器分别控制（send_timeout）。
+	// 限流与超时按实际尝试的 SMTP 服务器在 mailer 内部独立控制。
 	return d.send(ctx, t)
 }
 
-// limiter 限制全局发送尝试的最小间隔，包括重试。
+// limiter 限制单个 SMTP 服务器发送尝试的最小间隔。
 type limiter struct {
 	mu       sync.Mutex
 	interval time.Duration
@@ -210,7 +233,7 @@ type limiter struct {
 }
 
 func (l *limiter) wait(ctx context.Context) error {
-	if l.interval <= 0 {
+	if l == nil || l.interval <= 0 {
 		return ctx.Err()
 	}
 	l.mu.Lock()

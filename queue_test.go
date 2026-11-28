@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -10,17 +11,18 @@ import (
 )
 
 func TestQueueCapacityCountsUnfinishedTasks(t *testing.T) {
+	ctx := context.Background()
 	q := newQueue(2)
 	a, b := &task{ID: "a"}, &task{ID: "b"}
-	if q.push(a) != nil || q.push(b) != nil {
+	if q.push(ctx, a, 0) != nil || q.push(ctx, b, 0) != nil {
 		t.Fatal("push within capacity failed")
 	}
 	<-q.ready // 发送中仍占用容量
-	if err := q.push(&task{}); !errors.Is(err, errQueueFull) {
+	if err := q.push(ctx, &task{}, 0); !errors.Is(err, errQueueFull) {
 		t.Fatalf("got %v, want queue full", err)
 	}
 	q.retryAfter(a, time.Hour) // 等待重试仍占用容量
-	if err := q.push(&task{}); !errors.Is(err, errQueueFull) {
+	if err := q.push(ctx, &task{}, 0); !errors.Is(err, errQueueFull) {
 		t.Fatalf("got %v, want queue full", err)
 	}
 	if s := q.stats(); s.Pending != 2 || s.Ready != 1 || s.Waiting != 1 || s.InFlight != 0 {
@@ -28,16 +30,57 @@ func TestQueueCapacityCountsUnfinishedTasks(t *testing.T) {
 	}
 	<-q.ready
 	q.done()
-	if err := q.push(&task{}); err != nil {
+	if err := q.push(ctx, &task{}, 0); err != nil {
 		t.Fatalf("capacity not released: %v", err)
 	}
+}
+
+func TestQueueBackpressureWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		q := newQueue(1)
+		if err := q.push(ctx, &task{ID: "first"}, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// 释放空位前短时等待，释放后成功入队。
+		pushed := make(chan error, 1)
+		go func() {
+			pushed <- q.push(ctx, &task{ID: "second"}, 2*time.Second)
+		}()
+		synctest.Wait()
+		time.Sleep(500 * time.Millisecond)
+		<-q.ready
+		q.done()
+		if err := <-pushed; err != nil {
+			t.Fatalf("backpressure push failed: %v", err)
+		}
+
+		// 队列持续满载超时返回 errQueueFull。
+		start := time.Now()
+		err := q.push(ctx, &task{ID: "timeout"}, 2*time.Second)
+		if !errors.Is(err, errQueueFull) || time.Since(start) != 2*time.Second {
+			t.Fatalf("got %v after %v, want errQueueFull after 2s", err, time.Since(start))
+		}
+
+		// 关闭队列立即唤醒阻塞的入队请求。
+		closedErr := make(chan error, 1)
+		go func() {
+			closedErr <- q.push(ctx, &task{ID: "on-close"}, 2*time.Second)
+		}()
+		synctest.Wait()
+		q.close()
+		if err := <-closedErr; !errors.Is(err, errQueueClosed) {
+			t.Fatalf("got %v, want errQueueClosed", err)
+		}
+	})
 }
 
 func TestQueueRetryDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := newQueue(1)
 		item := &task{}
-		if err := q.push(item); err != nil {
+		if err := q.push(context.Background(), item, 0); err != nil {
 			t.Fatal(err)
 		}
 		<-q.ready
@@ -51,16 +94,17 @@ func TestQueueRetryDelay(t *testing.T) {
 
 func TestQueueCloseKeepsRetriesAndSignalsDrained(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
 		q := newQueue(2)
 		item := &task{}
-		if err := q.push(item); err != nil {
+		if err := q.push(ctx, item, 0); err != nil {
 			t.Fatal(err)
 		}
 		<-q.ready
 		q.retryAfter(item, 3*time.Second)
 		start := time.Now()
 		q.close()
-		if err := q.push(&task{}); !errors.Is(err, errQueueClosed) {
+		if err := q.push(ctx, &task{}, 0); !errors.Is(err, errQueueClosed) {
 			t.Fatalf("got %v, want closed", err)
 		}
 		if got := <-q.ready; got != item || time.Since(start) != 3*time.Second {
@@ -86,7 +130,7 @@ func TestQueueConcurrentPushAndClose(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 100 {
-				if q.push(&task{}) == nil {
+				if q.push(context.Background(), &task{}, 0) == nil {
 					accepted.Add(1)
 				}
 			}

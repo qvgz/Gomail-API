@@ -16,9 +16,15 @@ const (
 	MaxBodyLength   = 512 * 1024
 
 	DefaultSendTimeout = 10 * time.Second // 单个 SMTP 服务器一次投递的默认上限，含拨号、握手、认证、发送
-	SMTPProbeTimeout   = 5 * time.Second  // 复用连接前 NOOP 探测的上限
+	SMTPProbeTimeout   = 5 * time.Second  // 复用连接首条命令探测上限
 	SMTPIdleTimeout    = 60 * time.Second // worker 空闲超过该时长主动关闭连接
-	PrimaryCooldown    = 60 * time.Second // 主 SMTP 失败后优先使用备用的时长
+	ServerCooldown     = 60 * time.Second // SMTP 服务器连续故障后的冷却熔断时长
+
+	MaxRecipientsPerTx = 50              // 单次 SMTP 事务最大 RCPT TO 数量
+	DefaultMaxRetries  = 5               // 首次失败后的默认最大重试次数
+	RetryBaseDelay     = 5 * time.Second // 指数退避重试基准延迟
+	RetryMaxDelay      = 5 * time.Minute // 指数退避重试最大延迟
+	EnqueueWaitTimeout = 2 * time.Second // 队列满时 HTTP 入队短时背压等待上限
 
 	ShutdownTimeout = 30 * time.Second
 )

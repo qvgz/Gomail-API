@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func serveTest(handler http.Handler, method, target string, form url.Values) *httptest.ResponseRecorder {
@@ -34,6 +35,7 @@ func serveTest(handler http.Handler, method, target string, form url.Values) *ht
 
 func TestHTTPValidationAndQueue(t *testing.T) {
 	s := newService(testSettings(t, func(c *Config) { c.QueueCapacity = ptr(1) }), slog.New(slog.DiscardHandler))
+	s.enqueueWait = 0 // 本测试直接验证队列满快速返回 503
 	handler := s.routes()
 	valid := url.Values{"target_group": {"it"}, "subject": {"test"}, "content": {"body"}}
 	with := func(key, value string) url.Values {
@@ -50,12 +52,11 @@ func TestHTTPValidationAndQueue(t *testing.T) {
 	}{
 		{url.Values{}, 400},
 		{with("target_group", "missing"), 404},
-		{with("subject", "bad\r\nBcc: other@example.com"), 400},
 		{with("subject", "\t"), 400},
 		{with("subject", " "), 400},
-		{with("subject", strings.Repeat("x", MaxHeaderLength+1)), 400},
+		{with("subject", "\x00\x07"), 400},
 		{with("content", strings.Repeat("x", MaxBodyLength)), 400},
-		{valid, 200},
+		{with("content", ""), 200}, // 允许无正文告警通知
 		{valid, 503},
 	}
 	for i, test := range tests {
@@ -71,7 +72,8 @@ func TestHTTPValidationAndQueue(t *testing.T) {
 		t.Fatal("rejected requests counted as accepted")
 	}
 	queued := <-s.queue.ready
-	if queued.ID == "" || queued.CreatedAt.IsZero() || queued.Recipients[0].Address != "admin@example.com" || queued.Body != "body" {
+	if !strings.HasSuffix(queued.ID, "@example.com") || queued.CreatedAt.IsZero() ||
+		queued.Recipients[0].Address != "admin@example.com" || len(queued.Pending) != 1 {
 		t.Fatalf("invalid queued task: %+v", queued)
 	}
 
@@ -101,6 +103,88 @@ func TestHTTPValidationAndQueue(t *testing.T) {
 	}
 }
 
+func TestHTTPJSONAndSanitization(t *testing.T) {
+	s := newService(testSettings(t, func(c *Config) { c.QueueCapacity = ptr(10) }), slog.New(slog.DiscardHandler))
+	handler := s.routes()
+
+	// 1. 合法 JSON 请求（含空正文、换行主题和超长中文主题）。
+	longCN := strings.Repeat("告警", 400) // 2400 bytes
+	payload, _ := json.Marshal(map[string]any{
+		"target_group": " it ",
+		"subject":      "标题\r\nBcc: evil@example.com\t\x00" + longCN,
+		"content":      "正文\xff非法字节",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("json request failed: %d %s", rec.Code, rec.Body.String())
+	}
+	queued := <-s.queue.ready
+	if strings.ContainsAny(queued.Subject, "\r\n\t\x00") || len(queued.Subject) > MaxHeaderLength ||
+		!strings.HasSuffix(queued.Subject, "...") || !utf8.ValidString(queued.Subject) ||
+		!strings.HasPrefix(queued.Subject, "标题 Bcc: evil@example.com ") {
+		t.Fatalf("subject not safely sanitized/truncated: len=%d valid=%v subj=%q",
+			len(queued.Subject), utf8.ValidString(queued.Subject), queued.Subject[:min(60, len(queued.Subject))])
+	}
+	if !utf8.ValidString(queued.Body) || !strings.Contains(queued.Body, "\uFFFD") {
+		t.Fatalf("body UTF-8 not repaired: %q", queued.Body)
+	}
+	s.queue.done()
+
+	// 2. 省略 content 的合法 JSON 请求。
+	reqOmitContent := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"target_group":"it","subject":"only-subject"}`))
+	reqOmitContent.Header.Set("Content-Type", "application/json")
+	recOmit := httptest.NewRecorder()
+	handler.ServeHTTP(recOmit, reqOmitContent)
+	if recOmit.Code != http.StatusOK {
+		t.Fatalf("json without content failed: %d %s", recOmit.Code, recOmit.Body.String())
+	}
+	<-s.queue.ready
+	s.queue.done()
+
+	// 3. 未知字段或非法 JSON 必须返回 400（防字段拼错静默丢正文）。
+	for _, bad := range []string{
+		`{invalid`,
+		`{"target_group":"it","subject":"x","body":"typo"}`,
+		`{"target_group":"it","subject":"x"} {"extra":1}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(bad))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad json %q got %d, want 400", bad, rec.Code)
+		}
+	}
+}
+
+func TestHTTPBackpressureWait(t *testing.T) {
+	s := newService(testSettings(t, func(c *Config) { c.QueueCapacity = ptr(1) }), slog.New(slog.DiscardHandler))
+	s.enqueueWait = time.Second
+	handler := s.routes()
+
+	form := url.Values{"target_group": {"it"}, "subject": {"first"}, "content": {"body"}}
+	if rec := serveTest(handler, http.MethodPost, "/", form); rec.Code != http.StatusOK {
+		t.Fatalf("first push failed: %d", rec.Code)
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- serveTest(handler, http.MethodPost, "/", url.Values{"target_group": {"it"}, "subject": {"second"}, "content": {"body"}})
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	<-s.queue.ready
+	s.queue.done()
+
+	rec := <-done
+	if rec.Code != http.StatusOK {
+		t.Fatalf("backpressure request got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestHTTPMultipartForm(t *testing.T) {
 	s := newService(testSettings(t, nil), slog.New(slog.DiscardHandler))
 	var body bytes.Buffer
@@ -108,7 +192,7 @@ func TestHTTPMultipartForm(t *testing.T) {
 	for k, v := range map[string]string{"target_group": "it", "subject": "test", "content": "body"} {
 		_ = writer.WriteField(k, v)
 	}
-	writer.Close()
+	_ = writer.Close()
 	req := httptest.NewRequest(http.MethodPost, "/", &body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	rec := httptest.NewRecorder()
@@ -161,7 +245,7 @@ func TestConcurrentHTTPToSMTPDelivery(t *testing.T) {
 					continue
 				}
 				body, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
+				_ = resp.Body.Close()
 				id := resp.Header.Get("X-Message-ID")
 				if err != nil || resp.StatusCode != http.StatusOK || string(body) != "queued" || id == "" {
 					t.Errorf("request %d: status=%d error=%v", index, resp.StatusCode, err)
